@@ -513,7 +513,7 @@
         if (loadMoreBtn) {
             loadMoreBtn.addEventListener('click', function () {
                 state.expanded = true;
-                state.limit = 50;
+                state.limit = 300;
                 loadMovies();
                 loadMoreBtn.classList.add('hidden');
             });

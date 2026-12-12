@@ -61,11 +61,18 @@
 
         var backdrop = $('movie-backdrop');
         if (backdrop) {
-            // Backdrops are optional in the seed data, so the poster doubles as one.
-            var url = window.NyUI.posterUrl(movie.poster_path || movie.backdrop_path);
-            if (url) {
-                backdrop.src = url;
-                backdrop.addEventListener('error', function () { backdrop.remove(); });
+            var bgUrl = window.NyUI.posterUrl(movie.backdrop_path || movie.poster_path);
+            var fallbackUrl = window.NyUI.posterUrl(movie.poster_path);
+            if (bgUrl) {
+                backdrop.src = bgUrl;
+                backdrop.addEventListener('error', function () {
+                    if (fallbackUrl && backdrop.src !== fallbackUrl && !backdrop.dataset.retried) {
+                        backdrop.dataset.retried = '1';
+                        backdrop.src = fallbackUrl;
+                        return;
+                    }
+                    backdrop.remove();
+                });
             } else {
                 backdrop.remove();
             }
@@ -76,7 +83,7 @@
     }
 
     function loadMovie() {
-        return window.NyApi.get('api/movies?limit=50')
+        return window.NyApi.get('api/movies?movie_id=' + encodeURIComponent(cfg.movieId) + '&limit=300')
             .then(function (data) {
                 var movies = data.movies || [];
                 state.movie = movies.filter(function (item) {

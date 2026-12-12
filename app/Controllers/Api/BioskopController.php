@@ -10,14 +10,20 @@ class BioskopController extends BaseApiController
     public function movies()
     {
         $db     = db_connect();
-        $search = trim((string) ($this->request->getGet('search') ?? ''));
-        $age    = trim((string) ($this->request->getGet('age_rating') ?? ''));
-        $limit  = (int) ($this->request->getGet('limit') ?? 12);
+        $search  = trim((string) ($this->request->getGet('search') ?? ''));
+        $age     = trim((string) ($this->request->getGet('age_rating') ?? ''));
+        $movieId = (int) ($this->request->getGet('movie_id') ?? 0);
+        $limit   = (int) ($this->request->getGet('limit') ?? 12);
 
-        $limit = $limit > 0 ? min($limit, 50) : 12;
+        $limit = $limit > 0 ? min($limit, 300) : 12;
 
         $sql    = 'SELECT * FROM public.v_movies_lengkap_3nf WHERE 1 = 1';
         $params = [];
+
+        if ($movieId > 0) {
+            $sql .= ' AND movie_id = ?';
+            $params[] = $movieId;
+        }
 
         if ($search !== '') {
             $sql .= ' AND (title ILIKE ? OR original_title ILIKE ?)';
