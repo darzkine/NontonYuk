@@ -179,14 +179,21 @@ Detail kursi yang dipesan pada setiap transaksi.
 2. **`public.v_jadwal_bioskop_medan`**
    Menggabungkan `showtimes`, `movies`, `studios`, dan `booking_seats` untuk menghitung `total_capacity`, `seats_booked`, dan `seats_available`. Dipakai oleh `GET /api/showtimes`, `GET /api/showtimes/{id}/seats`, dan `GET /api/admin/showtimes`.
 
-### Index
+### Index & Constraint Tambahan (Hasil Audit)
+- `idx_users_email_lower` (`UNIQUE` pada `LOWER(users.email)`) — menjamin keunikan email secara *case-insensitive*.
 - `idx_users_api_token` pada `users (api_token)` (partial index `WHERE api_token IS NOT NULL`)
+- `idx_movies_popularity_title` pada `movies (popularity DESC, title ASC)` — mengoptimalkan katalog `204+` film.
+- `idx_movies_age_popularity` pada `movies (age_rating, popularity DESC)`
 - `idx_movie_genres_genre` pada `movie_genres (genre_id)`
+- `idx_seats_studio_order` pada `seats (studio_id, row_label, seat_number)`
 - `idx_showtimes_movie` pada `showtimes (movie_id)`
 - `idx_showtimes_date_movie` pada `showtimes (show_date, movie_id)`
 - `idx_showtimes_studio_date` pada `showtimes (studio_id, show_date)`
+- `uq_studio_showtime_slot` (`UNIQUE (studio_id, show_date, start_time)`) — mencegah duplikasi slot jadwal identik di studio yang sama.
 - `idx_bookings_user_time` pada `bookings (user_id, booking_time DESC)`
 - `idx_bookings_showtime` pada `bookings (showtime_id)`
+- `idx_bookings_status_time` pada `bookings (payment_status, booking_time DESC)` — mengoptimalkan grafik & filter laporan transaksi.
+- `uq_booking_showtime_pair` (`UNIQUE (booking_id, showtime_id)`) + `fk_booking_seats_booking_showtime` (`FOREIGN KEY (booking_id, showtime_id) REFERENCES bookings(booking_id, showtime_id)`) — menjamin kursi yang dipesan pada `booking_seats` selalu merujuk pada `showtime_id` yang sama dengan header `bookings`.
 - `idx_booking_seats_booking` pada `booking_seats (booking_id)`
 - `idx_booking_seats_seat` pada `booking_seats (seat_id)`
 

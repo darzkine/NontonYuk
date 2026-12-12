@@ -1,5 +1,6 @@
 /**
  * Landing page: hero preview, now showing grid, live schedule and studio cards.
+ * Deduplicates concurrent `/api/showtimes` fetches on initial page load.
  */
 (function () {
     'use strict';
@@ -14,7 +15,8 @@
         studios: null,
         scheduleDate: null,
         scheduleKecamatan: '',
-        scheduleStudioType: ''
+        scheduleStudioType: '',
+        showtimesPromise: null
     };
 
     var grid = document.getElementById('movie-grid');
@@ -23,6 +25,22 @@
     function setText(id, value) {
         var el = document.getElementById(id);
         if (el) { el.textContent = value; }
+    }
+
+    function fetchShowtimesShared(forceRefresh) {
+        if (!state.showtimesPromise || forceRefresh) {
+            state.showtimesPromise = window.NyApi.get('api/showtimes')
+                .then(function (data) {
+                    state.showtimes = data.showtimes || [];
+                    return state.showtimes;
+                })
+                .catch(function (err) {
+                    state.showtimesPromise = null;
+                    throw err;
+                });
+        }
+
+        return state.showtimesPromise;
     }
 
     // ------------------------------------------------------------------
@@ -80,7 +98,7 @@
 
         setText('banner-movie', booking.movie_title);
         setText('banner-meta', booking.studio_name + ' · ' + booking.start_time + ' · ' + window.NyUI.dateLabel(booking.show_date));
-        setText('banner-seats', booking.seat_codes.join(', '));
+        setText('banner-seats', (booking.seat_codes || []).join(', ') || '-');
         setText('banner-studio', booking.studio_type);
         setText('banner-total', window.NyUI.rupiah(booking.total_price));
     }
@@ -89,10 +107,11 @@
         var wrap = document.getElementById('hero-occupancy');
         if (!wrap) { return; }
 
-        var bars = showtimes.slice(0, 7).map(function (showtime, index) {
+        var slice = showtimes.slice(0, 7);
+        var bars = slice.map(function (showtime, index) {
             var capacity = showtime.total_capacity || 1;
             var ratio = Math.max(0.22, Math.min(1, showtime.seats_booked / capacity));
-            var tone = index === showtimes.slice(0, 7).length - 1 ? 'bg-lime' : 'bg-forest/70';
+            var tone = index === slice.length - 1 ? 'bg-lime' : 'bg-forest/70';
             return '<span class="flex-1 rounded-sm ' + tone + '" style="height:' + Math.round(ratio * 100) + '%"></span>';
         });
 
@@ -118,22 +137,25 @@
     function loadHero() {
         Promise.all([
             window.NyApi.get('api/movies?limit=4'),
-            window.NyApi.get('api/showtimes')
+            fetchShowtimesShared(false)
         ]).then(function (results) {
             var movies = results[0].movies || [];
-            var showtimes = results[1].showtimes || [];
+            var showtimes = results[1] || [];
             var upcoming = showtimes.filter(function (item) { return !item.is_started; });
             var featured = upcoming.length > 0 ? upcoming[0] : showtimes[0];
-            var movie = featured ? movies.filter(function (item) { return item.movie_id === featured.movie_id; })[0] : movies[0];
+            var movie = featured
+                ? (movies.filter(function (item) { return item.movie_id === featured.movie_id; })[0] || { title: featured.movie_title })
+                : movies[0];
 
-            fillPreview(movie || movies[0], featured);
+            fillPreview(movie, featured);
             renderOccupancy(showtimes);
 
             if (window.NyApi.token()) {
                 window.NyApi.get('api/my-bookings', { quietAuth: true })
                     .then(function (data) {
-                        if (data.bookings && data.bookings.length > 0) {
-                            fillTicketFromBooking(data.bookings[0]);
+                        var activeBookings = (data.bookings || []).filter(function (b) { return b.payment_status !== 'CANCELLED'; });
+                        if (activeBookings.length > 0) {
+                            fillTicketFromBooking(activeBookings[0]);
                         }
                     })
                     .catch(function () { /* keep the public preview */ });
@@ -258,7 +280,6 @@
             return;
         }
 
-        // cinema -> studio -> movie -> times
         var cinemas = {};
 
         filtered.forEach(function (item) {
@@ -297,13 +318,14 @@
                     var movie = studio.movies[movieTitle];
 
                     var times = movie.times.map(function (item) {
-                        if (item.is_started) {
-                            return '<span class="chip cursor-not-allowed opacity-40" aria-disabled="true" title="Sudah dimulai">' + item.start_time + '</span>';
+                        if (item.is_started || item.seats_available <= 0) {
+                            var reason = item.seats_available <= 0 ? 'Kursi habis' : 'Sudah dimulai';
+                            return '<span class="chip cursor-not-allowed opacity-40" aria-disabled="true" title="' + window.NyUI.escapeHtml(reason) + '">' + window.NyUI.escapeHtml(item.start_time) + '</span>';
                         }
 
                         return '<a class="chip" href="' + window.NyApi.BASE + 'booking/' + item.movie_id + '?showtime=' + item.showtime_id + '" title="' +
                             window.NyUI.escapeHtml(item.seats_available + ' kursi tersedia') + '">' +
-                            item.start_time + '</a>';
+                            window.NyUI.escapeHtml(item.start_time) + '</a>';
                     }).join('');
 
                     return '<div class="flex flex-wrap items-start gap-3 py-3 border-t border-gray-100 first:border-t-0 first:pt-0">' +
@@ -341,16 +363,15 @@
         window.NyUI.observeFade(listEl);
     }
 
-    function loadSchedule() {
+    function loadSchedule(forceRefresh) {
         var listEl = document.getElementById('schedule-list');
 
         if (listEl) {
             listEl.innerHTML = '<div class="skeleton h-28 w-full"></div><div class="skeleton mt-3 h-28 w-full"></div>';
         }
 
-        window.NyApi.get('api/showtimes')
-            .then(function (data) {
-                state.showtimes = data.showtimes || [];
+        fetchShowtimesShared(Boolean(forceRefresh))
+            .then(function () {
                 renderSchedule();
             })
             .catch(function (error) {
@@ -408,7 +429,7 @@
                     '<span class="text-2xl font-extrabold tracking-tight">' + window.NyUI.rupiah(type.min_price) + '</span>' +
                 '</div>' +
                 '<ul class="mt-5 space-y-2.5">' + facilities + '</ul>' +
-                '<button type="button" class="btn-lime mt-6 w-full ' + (highlighted ? '' : '') + '" data-studio-filter="' + window.NyUI.escapeHtml(type.studio_type) + '">Lihat jadwal</button>' +
+                '<button type="button" class="btn-lime mt-6 w-full" data-studio-filter="' + window.NyUI.escapeHtml(type.studio_type) + '">Lihat jadwal</button>' +
             '</article>';
         }).join('');
 
@@ -480,13 +501,17 @@
         }
 
         if (event.target.closest('#schedule-list [data-retry]')) {
-            loadSchedule();
+            loadSchedule(true);
             return;
         }
 
         if (event.target.closest('#studio-grid [data-retry]')) {
             loadStudios();
         }
+    });
+
+    document.addEventListener('ny:auth', function () {
+        loadHero();
     });
 
     document.addEventListener('DOMContentLoaded', function () {
@@ -519,7 +544,6 @@
             });
         }
 
-        // Hero tag pills drive the schedule filters.
         Array.prototype.slice.call(document.querySelectorAll('[data-hero-filter]')).forEach(function (pill) {
             pill.addEventListener('click', function () {
                 var kind = pill.dataset.heroFilter;
@@ -529,7 +553,8 @@
                     state.age = value;
                     if (ageSelect) { ageSelect.value = value; }
                     loadMovies();
-                    document.getElementById('now-showing').scrollIntoView({ behavior: 'smooth' });
+                    var section = document.getElementById('now-showing');
+                    if (section) { section.scrollIntoView({ behavior: 'smooth' }); }
                     return;
                 }
 
@@ -545,6 +570,6 @@
         loadHero();
         loadMovies();
         loadStudios();
-        loadSchedule();
+        loadSchedule(false);
     });
 })();

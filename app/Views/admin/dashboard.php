@@ -105,14 +105,17 @@
                 <div class="flex flex-wrap items-center justify-between gap-3">
                     <div>
                         <h2 class="text-base font-extrabold tracking-tight text-charcoal">Manajemen film</h2>
-                        <p class="mt-1 text-[11px] text-gray-400">Tambah, ubah, atau hapus judul dari katalog.</p>
+                        <p id="movies-count-label" class="mt-1 text-[11px] text-gray-400">Tambah, ubah, atau hapus judul dari katalog.</p>
                     </div>
-                    <button type="button" id="add-movie" class="btn-lime px-5 py-2.5 text-sm">Tambah film</button>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <input id="admin-movie-search" type="search" class="input-pill w-56 py-2 text-sm" placeholder="Cari judul film…" aria-label="Cari film di admin">
+                        <button type="button" id="add-movie" class="btn-lime px-5 py-2.5 text-sm">Tambah film</button>
+                    </div>
                 </div>
 
-                <div class="mt-5 overflow-x-auto">
-                    <table class="w-full min-w-[46rem] text-left text-sm">
-                        <thead>
+                <div class="mt-5 max-h-[38rem] overflow-auto">
+                    <table class="w-full min-w-[48rem] text-left text-sm">
+                        <thead class="sticky top-0 bg-white">
                             <tr class="border-b border-gray-100 text-[10px] uppercase tracking-wider text-gray-400">
                                 <th class="py-3 pr-3 font-bold">Film</th>
                                 <th class="py-3 pr-3 font-bold">Rating</th>
@@ -164,7 +167,7 @@
                             <span data-submit-label>Simpan jadwal</span>
                             <span data-submit-spinner class="hidden h-4 w-4 animate-spin rounded-full border-2 border-forest/30 border-t-forest"></span>
                         </button>
-                        <p class="text-[11px] leading-relaxed text-gray-400">Jeda minimal 15 menit antar film dalam satu studio.</p>
+                        <p class="text-[11px] leading-relaxed text-gray-400">Jeda minimal 15 menit antar film dalam satu studio (termasuk jadwal lewat tengah malam).</p>
                     </div>
                 </form>
 
@@ -197,14 +200,14 @@
                         <p id="bookings-summary" class="mt-1 text-[11px] text-gray-400">Memuat…</p>
                     </div>
                     <div class="flex flex-wrap gap-2">
-                        <input id="admin-search" type="search" class="input-pill w-48" placeholder="Cari kode booking…" aria-label="Cari kode booking">
+                        <input id="admin-search" type="search" class="input-pill w-52" placeholder="Cari kode / nama / email…" aria-label="Cari kode booking">
                         <input id="admin-date" type="date" class="input-pill w-40" aria-label="Filter tanggal transaksi">
                         <button type="button" id="admin-reset" class="btn-outline px-4 py-2 text-xs">Reset</button>
                     </div>
                 </div>
 
                 <div class="mt-5 overflow-x-auto">
-                    <table class="w-full min-w-[52rem] text-left text-sm">
+                    <table class="w-full min-w-[56rem] text-left text-sm">
                         <thead>
                             <tr class="border-b border-gray-100 text-[10px] uppercase tracking-wider text-gray-400">
                                 <th class="py-3 pr-3 font-bold">Kode</th>
@@ -212,7 +215,7 @@
                                 <th class="py-3 pr-3 font-bold">Film / jadwal</th>
                                 <th class="py-3 pr-3 font-bold">Kursi</th>
                                 <th class="py-3 pr-3 font-bold">Total</th>
-                                <th class="py-3 text-right font-bold">Status</th>
+                                <th class="py-3 text-right font-bold">Status / Aksi</th>
                             </tr>
                         </thead>
                         <tbody id="bookings-table"></tbody>
@@ -258,7 +261,7 @@
                     </div>
                     <div>
                         <label for="mf-duration" class="mb-1 block text-xs font-semibold text-charcoal/60">Durasi (menit)</label>
-                        <input id="mf-duration" type="number" min="1" class="input-pill" required>
+                        <input id="mf-duration" type="number" min="1" max="599" class="input-pill" required>
                     </div>
                     <div>
                         <label for="mf-age" class="mb-1 block text-xs font-semibold text-charcoal/60">Rating usia</label>
@@ -277,13 +280,17 @@
                         <label for="mf-votes" class="mb-1 block text-xs font-semibold text-charcoal/60">Jumlah vote</label>
                         <input id="mf-votes" type="number" min="0" class="input-pill">
                     </div>
+                    <div class="sm:col-span-2">
+                        <label for="mf-popularity" class="mb-1 block text-xs font-semibold text-charcoal/60">Skor popularitas</label>
+                        <input id="mf-popularity" type="number" min="0" step="0.01" class="input-pill" placeholder="100">
+                    </div>
                     <div>
                         <label for="mf-poster" class="mb-1 block text-xs font-semibold text-charcoal/60">Poster path</label>
                         <input id="mf-poster" class="input-pill" placeholder="/posters/film.jpg">
                     </div>
                     <div>
                         <label for="mf-backdrop" class="mb-1 block text-xs font-semibold text-charcoal/60">Backdrop path</label>
-                        <input id="mf-backdrop" class="input-pill" placeholder="/backdrops/film.jpg">
+                        <input id="mf-backdrop" class="input-pill" placeholder="/backdrops/film_bg.jpg">
                     </div>
                 </div>
 

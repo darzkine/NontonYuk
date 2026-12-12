@@ -1,5 +1,6 @@
 /**
  * Seat picker: date strip, live showtime filters, seat map and booking submit.
+ * Correctly resolves deep-linked `?showtime=<id>` across today AND future dates.
  */
 (function () {
     'use strict';
@@ -12,6 +13,7 @@
         showtimes: [],
         studios: null,
         date: window.NyUI.isoToday(),
+        extraDates: [],
         kecamatan: '',
         cinema: '',
         type: '',
@@ -83,7 +85,7 @@
     }
 
     function loadMovie() {
-        return window.NyApi.get('api/movies?movie_id=' + encodeURIComponent(cfg.movieId) + '&limit=300')
+        return window.NyApi.get('api/movies?movie_id=' + encodeURIComponent(cfg.movieId) + '&limit=1')
             .then(function (data) {
                 var movies = data.movies || [];
                 state.movie = movies.filter(function (item) {
@@ -112,26 +114,35 @@
 
         var today = window.NyUI.isoToday();
         var base = window.NyUI.parseDate(today);
-        var html = '';
+        var dates = [];
 
         for (var i = 0; i < 7; i++) {
             var date = new Date(base.getTime());
             date.setDate(base.getDate() + i);
             var iso = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+            dates.push(iso);
+        }
+
+        state.extraDates.forEach(function (iso) {
+            if (iso && dates.indexOf(iso) === -1) {
+                dates.push(iso);
+            }
+        });
+        dates.sort();
+
+        strip.innerHTML = dates.map(function (iso) {
             var active = iso === state.date;
 
-            html += '<button type="button" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-date="' + iso + '" ' +
+            return '<button type="button" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-date="' + iso + '" ' +
                 'class="flex min-w-[4.6rem] flex-col items-center rounded-2xl border px-3 py-2 transition ' +
                 (active
                     ? 'border-lime bg-lime text-forest shadow-card'
                     : 'border-gray-200 bg-white text-charcoal/70 hover:border-lime hover:text-forest') + '">' +
                 '<span class="text-[10px] font-bold uppercase tracking-wider ' + (active ? 'text-forest/60' : 'text-gray-400') + '">' +
                     window.NyUI.escapeHtml(window.NyUI.dateLabel(iso)) + '</span>' +
-                '<span class="mt-0.5 text-sm font-extrabold">' + window.NyUI.dateLabel(iso, 'short') + '</span>' +
+                '<span class="mt-0.5 text-sm font-extrabold">' + window.NyUI.escapeHtml(window.NyUI.dateLabel(iso, 'short')) + '</span>' +
             '</button>';
-        }
-
-        strip.innerHTML = html;
+        }).join('');
     }
 
     // ------------------------------------------------------------------
@@ -246,7 +257,7 @@
                         '<h3 class="text-base font-extrabold tracking-tight text-charcoal">' + window.NyUI.escapeHtml(cinemaName) + '</h3>' +
                         '<p class="mt-0.5 text-[11px] font-medium text-gray-500">' + window.NyUI.escapeHtml(cinema.kecamatan) + '</p>' +
                     '</div>' +
-                    '<span class="badge-lime">' + window.NyUI.dateLabel(state.date) + '</span>' +
+                    '<span class="badge-lime">' + window.NyUI.escapeHtml(window.NyUI.dateLabel(state.date)) + '</span>' +
                 '</div>' + studios +
             '</article>';
         }).join('');
@@ -330,6 +341,27 @@
         }).join('');
     }
 
+    function applySeatPayload(data) {
+        var empty = $('seat-empty');
+        var loading = $('seat-loading');
+        var map = $('seat-map');
+
+        state.showtime = data.showtime;
+        state.seats = data.seats || [];
+        state.selected = state.selected.filter(function (id) {
+            return state.seats.some(function (seat) { return seat.seat_id === id && !seat.is_booked; });
+        });
+
+        if (empty) { empty.classList.add('hidden'); }
+        if (loading) { loading.classList.add('hidden'); }
+        if (map) { map.classList.remove('hidden'); }
+
+        setText('seat-caption', data.showtime.cinema_name + ' · ' + data.showtime.studio_name + ' · ' + data.showtime.start_time);
+        renderSeats();
+        renderSummary();
+        renderShowtimes();
+    }
+
     function loadSeats(showtimeId) {
         var empty = $('seat-empty');
         var loading = $('seat-loading');
@@ -341,19 +373,7 @@
 
         return window.NyApi.get('api/showtimes/' + showtimeId + '/seats')
             .then(function (data) {
-                state.showtime = data.showtime;
-                state.seats = data.seats || [];
-                state.selected = state.selected.filter(function (id) {
-                    return state.seats.some(function (seat) { return seat.seat_id === id && !seat.is_booked; });
-                });
-
-                if (loading) { loading.classList.add('hidden'); }
-                if (map) { map.classList.remove('hidden'); }
-
-                setText('seat-caption', data.showtime.cinema_name + ' · ' + data.showtime.studio_name + ' · ' + data.showtime.start_time);
-                renderSeats();
-                renderSummary();
-                renderShowtimes();
+                applySeatPayload(data);
             })
             .catch(function (error) {
                 if (loading) { loading.classList.add('hidden'); }
@@ -365,13 +385,6 @@
     // ------------------------------------------------------------------
     // Summary
     // ------------------------------------------------------------------
-    function selectedSeatCodes() {
-        return state.selected.map(function (id) {
-            var seat = state.seats.filter(function (item) { return item.seat_id === id; })[0];
-            return seat ? seat.seat_code : '';
-        }).filter(Boolean).join(', ');
-    }
-
     function renderSummary() {
         var showtime = state.showtime;
         var price = showtime ? Number(showtime.ticket_price) : 0;
@@ -403,7 +416,7 @@
 
         var button = $('btn-book');
         if (button) {
-            button.disabled = state.busy || !showtime || state.selected.length === 0;
+            button.disabled = state.busy || !showtime || showtime.is_started || state.selected.length === 0;
         }
 
         var bar = $('mobile-bar');
@@ -430,8 +443,9 @@
     }
 
     function toggleSeat(button) {
-        var seatId = Number(button.dataset.seatId);
+        if (!state.showtime || state.showtime.is_started) { return; }
 
+        var seatId = Number(button.dataset.seatId);
         if (button.dataset.seatBooked === '1') { return; }
 
         var index = state.selected.indexOf(seatId);
@@ -520,6 +534,7 @@
                 window.NyUI.toast(error.message, 'error');
                 state.selected = [];
                 await loadSeats(state.showtime.showtime_id);
+                await loadShowtimes();
             } else {
                 window.NyUI.toast(error.message, 'error');
             }
@@ -586,6 +601,11 @@
             return;
         }
 
+        if (event.target.closest('#showtime-list [data-retry]')) {
+            loadShowtimes();
+            return;
+        }
+
         if (event.target.closest('[data-eticket-close]')) {
             var modal = $('eticket-modal');
             if (modal) {
@@ -610,6 +630,35 @@
         }
     });
 
+    function resolveInitialShowtime() {
+        var initId = Number(cfg.initialShowtime || 0);
+        if (!initId) {
+            return loadShowtimes();
+        }
+
+        // Fetch the target showtime directly so tomorrow/future showtimes switch `state.date` cleanly.
+        return window.NyApi.get('api/showtimes/' + initId + '/seats')
+            .then(function (data) {
+                if (data && data.showtime && Number(data.showtime.movie_id) === Number(cfg.movieId)) {
+                    state.date = data.showtime.show_date;
+                    if (state.extraDates.indexOf(state.date) === -1) {
+                        state.extraDates.push(state.date);
+                    }
+                    buildDateStrip();
+                    return loadShowtimes().then(function () {
+                        if (!data.showtime.is_started && data.showtime.seats_available > 0) {
+                            applySeatPayload(data);
+                        }
+                    });
+                }
+
+                return loadShowtimes();
+            })
+            .catch(function () {
+                return loadShowtimes();
+            });
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         window.NyUI.observeFade();
         buildDateStrip();
@@ -627,7 +676,6 @@
             });
         });
 
-        // Keep the checkout bar tied to the seat section so it never covers the footer.
         var seatSection = $('seat-section');
         if (seatSection && 'IntersectionObserver' in window) {
             new IntersectionObserver(function (entries) {
@@ -660,18 +708,6 @@
             .catch(function () { /* filters stay empty, schedule still works */ });
 
         loadMovie();
-        studiosRequest.then(function () { return loadShowtimes(); }).then(function () {
-            if (cfg.initialShowtime) {
-                var target = state.showtimes.filter(function (item) {
-                    return Number(item.showtime_id) === Number(cfg.initialShowtime);
-                })[0];
-
-                if (target) {
-                    state.showtime = target;
-                    renderShowtimes();
-                    loadSeats(target.showtime_id);
-                }
-            }
-        });
+        studiosRequest.then(resolveInitialShowtime);
     });
 })();

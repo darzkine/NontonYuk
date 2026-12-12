@@ -1,5 +1,6 @@
 /**
- * "Tiket Saya": renders the logged-in customer's e-tickets.
+ * "Tiket Saya": renders the logged-in customer's e-tickets and supports
+ * cancelling upcoming tickets before showtime starts.
  */
 (function () {
     'use strict';
@@ -24,7 +25,13 @@
 
     function ticketCard(booking) {
         var poster = window.NyUI.posterFrame(booking.poster_path, booking.movie_title, 'aspect-[2/3] w-full rounded-xl');
-        var seats = (booking.seat_codes || []).join(', ');
+        var seats = (booking.seat_codes || []).join(', ') || '—';
+        var cancelBtn = booking.is_cancellable
+            ? '<button type="button" data-cancel-booking="' + booking.booking_id + '" ' +
+                'data-booking-code="' + window.NyUI.escapeHtml(booking.booking_code) + '" ' +
+                'class="no-print mt-2 w-full rounded-full border border-red-200 px-3 py-1.5 text-[11px] font-bold text-red-600 transition hover:bg-red-50">' +
+                'Batalkan tiket</button>'
+            : '';
 
         return '<article class="ticket-card fade-up overflow-hidden rounded-3xl bg-white shadow-card ring-1 ring-black/5">' +
             '<div class="flex flex-col gap-4 p-4 sm:flex-row sm:p-5">' +
@@ -57,7 +64,9 @@
                             window.NyUI.escapeHtml(booking.booking_code) + '</p>' +
                     '</div>' +
                     '<div class="barcode mt-4 h-10 w-full rounded opacity-80" aria-hidden="true"></div>' +
-                    '<p class="mt-2 text-right text-[10px] font-semibold text-gray-400">Tunjukkan ke petugas</p>' +
+                    '<p class="mt-2 text-right text-[10px] font-semibold text-gray-400">' +
+                        (booking.payment_status === 'CANCELLED' ? 'Dibatalkan' : 'Tunjukkan ke petugas') + '</p>' +
+                    cancelBtn +
                 '</div>' +
             '</div>' +
         '</article>';
@@ -119,6 +128,20 @@
             });
     }
 
+    async function cancelTicket(bookingId, code) {
+        if (!window.confirm('Batalkan tiket "' + code + '"? Kursi akan dilepas kembali ke studio.')) {
+            return;
+        }
+
+        try {
+            await window.NyApi.post('api/bookings/' + bookingId + '/cancel', {});
+            window.NyUI.toast('Tiket ' + code + ' berhasil dibatalkan.', 'success');
+            load();
+        } catch (error) {
+            window.NyUI.toast(error.message, 'error');
+        }
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         window.NyUI.observeFade();
         load();
@@ -140,6 +163,12 @@
     document.addEventListener('click', function (event) {
         if (event.target.closest('#tickets-list [data-retry]')) {
             load();
+            return;
+        }
+
+        var cancelBtn = event.target.closest('[data-cancel-booking]');
+        if (cancelBtn) {
+            cancelTicket(Number(cancelBtn.dataset.cancelBooking), cancelBtn.dataset.bookingCode || '');
         }
     });
 })();

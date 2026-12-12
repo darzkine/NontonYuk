@@ -1,46 +1,45 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Filters;
 
 use App\Libraries\Auth;
+use App\Models\UserModel;
 use CodeIgniter\Filters\FilterInterface;
 use CodeIgniter\HTTP\RequestInterface;
 use CodeIgniter\HTTP\ResponseInterface;
 use Config\Services;
 
 /**
- * Bearer-token guard for /api/*.
+ * Bearer-token guard for `/api/*`.
  *
- * Only the sha256 hash of a token is stored, so the raw token never touches
- * the database. Filter arguments decide the required role: `apiauth:admin`.
+ * Only the SHA-256 hash of a token is stored in `public.users.api_token`,
+ * so raw tokens never touch the database. Filter arguments enforce RBAC:
+ * e.g. `apiauth:admin`.
  */
 class ApiAuthFilter implements FilterInterface
 {
     public function before(RequestInterface $request, $arguments = null)
     {
-        $header = $request->getHeaderLine('Authorization');
+        $header = trim($request->getHeaderLine('Authorization'));
 
         if (! preg_match('/^Bearer\s+([A-Fa-f0-9]{64})$/', $header, $matches)) {
             return $this->deny(401, 'Token tidak ditemukan. Silakan masuk terlebih dahulu.');
         }
 
-        $user = db_connect()->table('users')
-            ->select('user_id, full_name, email, phone, role')
-            ->where('api_token', hash('sha256', $matches[1]))
-            ->get()
-            ->getRowArray();
+        $users = new UserModel();
+        $user  = $users->findByRawToken($matches[1]);
 
         if ($user === null) {
             return $this->deny(401, 'Sesi sudah berakhir. Silakan masuk kembali.');
         }
 
-        $requiredRole = $arguments[0] ?? null;
+        $requiredRole = is_array($arguments) ? ($arguments[0] ?? null) : null;
 
-        if ($requiredRole !== null && $user['role'] !== $requiredRole) {
+        if ($requiredRole !== null && ($user['role'] ?? '') !== $requiredRole) {
             return $this->deny(403, 'Akses ditolak. Halaman ini hanya untuk ' . $requiredRole . '.');
         }
-
-        $user['user_id'] = (int) $user['user_id'];
 
         Auth::set($user);
 
@@ -56,6 +55,10 @@ class ApiAuthFilter implements FilterInterface
     {
         return Services::response()
             ->setStatusCode($status)
-            ->setJSON(['status' => false, 'message' => $message, 'errors' => new \stdClass()]);
+            ->setJSON([
+                'status'  => false,
+                'message' => $message,
+                'errors'  => new \stdClass(),
+            ]);
     }
 }

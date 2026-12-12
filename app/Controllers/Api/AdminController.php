@@ -1,57 +1,38 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Controllers\Api;
 
-use CodeIgniter\Database\Exceptions\DatabaseException;
+use App\Libraries\Auth;
+use App\Models\BookingModel;
+use App\Models\MovieModel;
+use App\Models\ShowtimeModel;
+use App\Models\StudioModel;
+use CodeIgniter\HTTP\ResponseInterface;
 
 /**
- * Admin area: statistics, movie CRUD, showtime CRUD and transaction logs.
+ * Admin endpoints: dashboard KPIs, movie CRUD, race-safe showtime CRUD with
+ * cross-midnight overlap detection, transaction listing, and booking cancellation.
  */
 class AdminController extends BaseApiController
 {
-    private const CLEANUP_MINUTES = 15;
-
     public function dashboard()
     {
-        $db    = db_connect();
-        $today = self::jakartaNow()->format('Y-m-d');
+        $today   = self::jakartaNow()->format('Y-m-d');
+        $summary = (new BookingModel())->dashboardSummary($today);
 
-        $revenue = (float) $db->query(
-            "SELECT COALESCE(SUM(total_price), 0) AS total FROM public.bookings WHERE payment_status = 'PAID'"
-        )->getRowArray()['total'];
-
-        $tickets = (int) $db->query(
-            "SELECT COUNT(*) AS total
-             FROM public.booking_seats bs
-             JOIN public.bookings b ON b.booking_id = bs.booking_id
-             WHERE b.payment_status = 'PAID'"
-        )->getRowArray()['total'];
-
-        $totalMovies = (int) $db->table('movies')->countAllResults();
-
-        $todayShowtimes = (int) $db->table('showtimes')->where('show_date', $today)->countAllResults();
-
-        $chart = $db->query(
-            "SELECT d::date AS day, COALESCE(SUM(b.total_price), 0) AS revenue
-             FROM generate_series((? )::date - 6, (?)::date, interval '1 day') AS d
-             LEFT JOIN public.bookings b
-                    ON b.booking_time::date = d::date AND b.payment_status = 'PAID'
-             GROUP BY d
-             ORDER BY d ASC",
-            [$today, $today]
-        )->getResultArray();
-
-        $series = array_map(static fn (array $row) => [
+        $series = array_map(static fn (array $row): array => [
             'date'    => (string) $row['day'],
             'revenue' => self::toFloat($row['revenue']),
-        ], $chart);
+        ], $summary['chart']);
 
         return $this->ok([
             'stats' => [
-                'revenue'         => $revenue,
-                'tickets_sold'    => $tickets,
-                'total_movies'    => $totalMovies,
-                'today_showtimes' => $todayShowtimes,
+                'revenue'         => $summary['revenue'],
+                'tickets_sold'    => $summary['tickets_sold'],
+                'total_movies'    => $summary['total_movies'],
+                'today_showtimes' => $summary['today_showtimes'],
             ],
             'revenue_7_days' => $series,
             'today'          => $today,
@@ -64,84 +45,95 @@ class AdminController extends BaseApiController
 
     public function movies()
     {
-        $rows = db_connect()->query(
-            'SELECT * FROM public.v_movies_lengkap_3nf ORDER BY title ASC'
-        )->getResultArray();
-
-        $genres = db_connect()->table('genres')
-            ->select('genre_id, genre_name, genre_description')
-            ->orderBy('genre_name', 'ASC')
-            ->get()
-            ->getResultArray();
+        $model  = new MovieModel();
+        $rows   = $model->allCatalogOrderedByTitle();
+        $genres = $model->allGenres();
 
         return $this->ok([
-            'movies' => array_map(fn (array $row) => $this->presentMovie($row), $rows),
-            'genres' => array_map(static fn (array $row) => [
-                'genre_id'   => self::toInt($row['genre_id']),
-                'genre_name' => $row['genre_name'],
-                'genre_description' => $row['genre_description'],
+            'movies' => array_map(fn (array $row): array => $this->presentMovie($row), $rows),
+            'genres' => array_map(static fn (array $row): array => [
+                'genre_id'          => self::toInt($row['genre_id']),
+                'genre_name'        => (string) $row['genre_name'],
+                'genre_description' => (string) $row['genre_description'],
             ], $genres),
         ], 'Daftar film berhasil dimuat.');
     }
 
     public function createMovie()
     {
-        $input = $this->payload();
+        $raw = $this->payload();
+        if ($this->malformedJson) {
+            return $this->fail('Format JSON tidak valid.', [], 400);
+        }
 
-        if (($errors = $this->validateMovie($input)) !== []) {
+        $model = new MovieModel();
+        [$data, $errors] = $this->normaliseAndValidateMovie($raw, $model, true, null);
+
+        if ($errors !== []) {
             return $this->fail('Data film belum lengkap.', $errors, 422);
         }
 
-        $db = db_connect();
-        $db->transException(true)->transStart();
+        try {
+            $movieId = $model->createWithGenres($data, array_map('intval', (array) $raw['genre_ids']));
+            $created = $model->findCatalogRow($movieId);
 
-        $db->table('movies')->insert($this->movieColumns($input));
-        $movieId = (int) $db->insertID();
+            return $this->created([
+                'movie' => $created !== null ? $this->presentMovie($created) : null,
+            ], 'Film berhasil ditambahkan.');
+        } catch (\Throwable $e) {
+            log_message('error', 'AdminController::createMovie error: {msg}', ['msg' => $e->getMessage()]);
 
-        $this->syncGenres($movieId, $input['genre_ids'] ?? []);
-        $db->transCommit();
-
-        return $this->created(['movie' => $this->findMovie($movieId)], 'Film berhasil ditambahkan.');
+            return $this->fail('Gagal menyimpan film. Silakan coba lagi.', [], 500);
+        }
     }
 
     public function updateMovie($id = null)
     {
         $movieId = (int) $id;
-        $input   = $this->payload();
-        $existing = $this->findMovie($movieId);
+        $raw     = $this->payload();
+        if ($this->malformedJson) {
+            return $this->fail('Format JSON tidak valid.', [], 400);
+        }
+
+        $model    = new MovieModel();
+        $existing = $model->findCatalogRow($movieId);
 
         if ($existing === null) {
             return $this->fail('Film tidak ditemukan.', [], 404);
         }
 
-        if (($errors = $this->validateMovie($input)) !== []) {
+        $requireGenres   = array_key_exists('genre_ids', $raw);
+        [$data, $errors] = $this->normaliseAndValidateMovie($raw, $model, $requireGenres, $existing);
+
+        if ($errors !== []) {
             return $this->fail('Data film belum lengkap.', $errors, 422);
         }
 
-        $db = db_connect();
-        $db->transException(true)->transStart();
+        try {
+            $genreIds = $requireGenres ? array_map('intval', (array) $raw['genre_ids']) : null;
+            $model->updateWithGenres($movieId, $data, $genreIds);
+            $updated = $model->findCatalogRow($movieId);
 
-        $db->table('movies')->where('id', $movieId)->update($this->movieColumns($input));
+            return $this->ok([
+                'movie' => $updated !== null ? $this->presentMovie($updated) : null,
+            ], 'Film berhasil diperbarui.');
+        } catch (\Throwable $e) {
+            log_message('error', 'AdminController::updateMovie error: {msg}', ['msg' => $e->getMessage()]);
 
-        if (array_key_exists('genre_ids', $input)) {
-            $this->syncGenres($movieId, $input['genre_ids']);
+            return $this->fail('Gagal memperbarui film. Silakan coba lagi.', [], 500);
         }
-
-        $db->transCommit();
-
-        return $this->ok(['movie' => $this->findMovie($movieId)], 'Film berhasil diperbarui.');
     }
 
     public function deleteMovie($id = null)
     {
         $movieId = (int) $id;
-        $db      = db_connect();
+        $model   = new MovieModel();
 
-        if ($this->findMovie($movieId) === null) {
+        if ($model->findCatalogRow($movieId) === null) {
             return $this->fail('Film tidak ditemukan.', [], 404);
         }
 
-        $showtimes = $db->table('showtimes')->where('movie_id', $movieId)->countAllResults();
+        $showtimes = $model->countShowtimesForMovie($movieId);
 
         if ($showtimes > 0) {
             return $this->fail(
@@ -151,7 +143,7 @@ class AdminController extends BaseApiController
             );
         }
 
-        $db->table('movies')->where('id', $movieId)->delete();
+        $model->deleteMovieById($movieId);
 
         return $this->ok(['movie_id' => $movieId], 'Film berhasil dihapus.');
     }
@@ -162,34 +154,25 @@ class AdminController extends BaseApiController
 
     public function showtimes()
     {
-        $rows = db_connect()->query(
-            'SELECT sh.showtime_id, sh.show_date, sh.start_time, sh.ticket_price,
-                    sh.movie_id, sh.studio_id,
-                    m.title AS movie_title, m.duration_minutes, m.age_rating, m.poster_path,
-                    st.cinema_name, st.kecamatan, st.studio_name, st.studio_type,
-                    (SELECT count(*) FROM public.bookings b WHERE b.showtime_id = sh.showtime_id) AS bookings_count
-             FROM public.showtimes sh
-             JOIN public.movies m ON m.id = sh.movie_id
-             JOIN public.studios st ON st.studio_id = sh.studio_id
-             ORDER BY sh.show_date DESC, sh.start_time ASC'
-        )->getResultArray();
+        $rows = (new ShowtimeModel())->listForAdmin(400);
 
-        $showtimes = array_map(static fn (array $row) => [
-            'showtime_id'     => self::toInt($row['showtime_id']),
-            'movie_id'        => self::toInt($row['movie_id']),
-            'studio_id'       => self::toInt($row['studio_id']),
-            'movie_title'     => $row['movie_title'],
-            'duration_minutes'=> self::toInt($row['duration_minutes']),
-            'age_rating'      => $row['age_rating'],
-            'poster_path'     => $row['poster_path'],
-            'cinema_name'     => $row['cinema_name'],
-            'kecamatan'       => $row['kecamatan'],
-            'studio_name'     => $row['studio_name'],
-            'studio_type'     => $row['studio_type'],
-            'show_date'       => $row['show_date'],
-            'start_time'      => substr((string) $row['start_time'], 0, 5),
-            'ticket_price'    => self::toFloat($row['ticket_price']),
-            'bookings_count'  => self::toInt($row['bookings_count']),
+        $showtimes = array_map(static fn (array $row): array => [
+            'showtime_id'          => self::toInt($row['showtime_id']),
+            'movie_id'             => self::toInt($row['movie_id']),
+            'studio_id'            => self::toInt($row['studio_id']),
+            'movie_title'          => (string) $row['movie_title'],
+            'duration_minutes'     => self::toInt($row['duration_minutes']),
+            'age_rating'           => (string) $row['age_rating'],
+            'poster_path'          => (string) $row['poster_path'],
+            'cinema_name'          => (string) $row['cinema_name'],
+            'kecamatan'            => (string) $row['kecamatan'],
+            'studio_name'          => (string) $row['studio_name'],
+            'studio_type'          => (string) $row['studio_type'],
+            'show_date'            => (string) $row['show_date'],
+            'start_time'           => substr((string) $row['start_time'], 0, 5),
+            'ticket_price'         => self::toFloat($row['ticket_price']),
+            'bookings_count'       => self::toInt($row['bookings_count']),
+            'total_bookings_count' => self::toInt($row['total_bookings_count'] ?? $row['bookings_count']),
         ], $rows);
 
         return $this->ok(['showtimes' => $showtimes], 'Daftar jadwal berhasil dimuat.');
@@ -198,85 +181,123 @@ class AdminController extends BaseApiController
     public function createShowtime()
     {
         $input = $this->payload();
-
-        if (($result = $this->prepareShowtime($input)) instanceof \CodeIgniter\HTTP\ResponseInterface) {
-            return $result;
+        if ($this->malformedJson) {
+            return $this->fail('Format JSON tidak valid.', [], 400);
         }
 
-        [$movie, $studio, $payload] = $result;
-
-        if (($conflict = $this->findOverlap($studio, $payload['show_date'], $payload['start_time'], $movie)) !== null) {
-            return $this->overlapResponse($conflict);
+        $prepared = $this->prepareShowtime($input);
+        if ($prepared instanceof ResponseInterface) {
+            return $prepared;
         }
 
-        $db = db_connect();
-        $db->table('showtimes')->insert($payload);
+        [$movie, $studio, $payload] = $prepared;
 
-        return $this->created([
-            'showtime_id' => (int) $db->insertID(),
-            'show_date'   => $payload['show_date'],
-            'start_time'  => substr($payload['start_time'], 0, 5),
-            'movie_title' => $movie['title'],
-            'studio_name' => $studio['studio_name'],
-        ], 'Jadwal berhasil ditambahkan.');
+        try {
+            $result = (new ShowtimeModel())->createAtomic($payload, (int) $movie['duration_minutes']);
+
+            if (! $result['ok']) {
+                if (($result['reason'] ?? '') === 'overlap' && isset($result['conflict'])) {
+                    return $this->overlapResponse($result['conflict']);
+                }
+
+                return $this->fail('Studio tidak ditemukan.', ['studio_id' => 'Studio tidak valid.'], 422);
+            }
+
+            return $this->created([
+                'showtime_id' => $result['showtime_id'],
+                'show_date'   => $payload['show_date'],
+                'start_time'  => substr((string) $payload['start_time'], 0, 5),
+                'movie_title' => (string) $movie['title'],
+                'studio_name' => (string) $studio['studio_name'],
+            ], 'Jadwal berhasil ditambahkan.');
+        } catch (\Throwable $e) {
+            log_message('error', 'AdminController::createShowtime error: {msg}', ['msg' => $e->getMessage()]);
+
+            return $this->fail('Gagal menyimpan jadwal. Silakan coba lagi.', [], 500);
+        }
     }
 
     public function updateShowtime($id = null)
     {
         $showtimeId = (int) $id;
-        $db         = db_connect();
-
-        $existing = $db->table('showtimes')->where('showtime_id', $showtimeId)->get()->getRowArray();
-
-        if ($existing === null) {
-            return $this->fail('Jadwal tidak ditemukan.', [], 404);
+        $input      = $this->payload();
+        if ($this->malformedJson) {
+            return $this->fail('Format JSON tidak valid.', [], 400);
         }
 
-        $input = $this->payload();
-
-        if (($result = $this->prepareShowtime($input)) instanceof \CodeIgniter\HTTP\ResponseInterface) {
-            return $result;
+        $prepared = $this->prepareShowtime($input);
+        if ($prepared instanceof ResponseInterface) {
+            return $prepared;
         }
 
-        [$movie, $studio, $payload] = $result;
+        [$movie, $studio, $payload] = $prepared;
 
-        if (($conflict = $this->findOverlap($studio, $payload['show_date'], $payload['start_time'], $movie, $showtimeId)) !== null) {
-            return $this->overlapResponse($conflict);
+        try {
+            $result = (new ShowtimeModel())->updateAtomic($showtimeId, $payload, (int) $movie['duration_minutes']);
+
+            if (! $result['ok']) {
+                $reason = $result['reason'] ?? '';
+
+                if ($reason === 'not_found') {
+                    return $this->fail('Jadwal tidak ditemukan.', [], 404);
+                }
+
+                if ($reason === 'has_active_bookings_studio_locked') {
+                    return $this->fail(
+                        'Studio tidak dapat diubah karena jadwal ini sudah memiliki ' . ($result['active_bookings'] ?? 1) . ' tiket aktif.',
+                        ['studio_id' => 'Batalkan tiket aktif terlebih dahulu jika ingin memindahkan studio.'],
+                        409
+                    );
+                }
+
+                if ($reason === 'overlap' && isset($result['conflict'])) {
+                    return $this->overlapResponse($result['conflict']);
+                }
+
+                return $this->fail('Gagal memperbarui jadwal.', [], 422);
+            }
+
+            return $this->ok([
+                'showtime_id' => $showtimeId,
+                'show_date'   => $payload['show_date'],
+                'start_time'  => substr((string) $payload['start_time'], 0, 5),
+                'movie_title' => (string) $movie['title'],
+                'studio_name' => (string) $studio['studio_name'],
+            ], 'Jadwal berhasil diperbarui.');
+        } catch (\Throwable $e) {
+            log_message('error', 'AdminController::updateShowtime error: {msg}', ['msg' => $e->getMessage()]);
+
+            return $this->fail('Gagal memperbarui jadwal. Silakan coba lagi.', [], 500);
         }
-
-        $db->table('showtimes')->where('showtime_id', $showtimeId)->update($payload);
-
-        return $this->ok([
-            'showtime_id' => $showtimeId,
-            'show_date'   => $payload['show_date'],
-            'start_time'  => substr($payload['start_time'], 0, 5),
-            'movie_title' => $movie['title'],
-            'studio_name' => $studio['studio_name'],
-        ], 'Jadwal berhasil diperbarui.');
     }
 
     public function deleteShowtime($id = null)
     {
         $showtimeId = (int) $id;
-        $db         = db_connect();
 
-        if ($db->table('showtimes')->where('showtime_id', $showtimeId)->countAllResults() === 0) {
-            return $this->fail('Jadwal tidak ditemukan.', [], 404);
+        try {
+            $result = (new ShowtimeModel())->deleteAtomic($showtimeId);
+
+            if (! $result['ok']) {
+                if (($result['reason'] ?? '') === 'not_found') {
+                    return $this->fail('Jadwal tidak ditemukan.', [], 404);
+                }
+
+                $count = (int) ($result['bookings_count'] ?? 1);
+
+                return $this->fail(
+                    'Jadwal ini sudah punya ' . $count . ' riwayat transaksi sehingga tidak bisa dihapus.',
+                    ['showtime_id' => 'Riwayat transaksi dijaga agar laporan keuangan tetap akurat.'],
+                    409
+                );
+            }
+
+            return $this->ok(['showtime_id' => $showtimeId], 'Jadwal berhasil dihapus.');
+        } catch (\Throwable $e) {
+            log_message('error', 'AdminController::deleteShowtime error: {msg}', ['msg' => $e->getMessage()]);
+
+            return $this->fail('Gagal menghapus jadwal. Silakan coba lagi.', [], 500);
         }
-
-        $bookings = $db->table('bookings')->where('showtime_id', $showtimeId)->countAllResults();
-
-        if ($bookings > 0) {
-            return $this->fail(
-                'Jadwal ini sudah punya ' . $bookings . ' transaksi sehingga tidak bisa dihapus.',
-                ['showtime_id' => 'Batalkan atau pindahkan transaksi terlebih dahulu.'],
-                409
-            );
-        }
-
-        $db->table('showtimes')->where('showtime_id', $showtimeId)->delete();
-
-        return $this->ok(['showtime_id' => $showtimeId], 'Jadwal berhasil dihapus.');
     }
 
     // -----------------------------------------------------------------
@@ -285,60 +306,29 @@ class AdminController extends BaseApiController
 
     public function bookings()
     {
-        $db     = db_connect();
-        $sql    = "SELECT b.booking_code, b.booking_time, b.customer_name, b.customer_email,
-                          b.total_price, b.payment_status,
-                          sh.show_date, sh.start_time,
-                          m.title AS movie_title,
-                          st.cinema_name, st.studio_name,
-                          string_agg(se.seat_code, ', ' ORDER BY se.row_label, se.seat_number) AS seat_codes,
-                          count(bs.booking_seat_id) AS seat_count
-                   FROM public.bookings b
-                   JOIN public.showtimes sh ON sh.showtime_id = b.showtime_id
-                   JOIN public.movies m ON m.id = sh.movie_id
-                   JOIN public.studios st ON st.studio_id = sh.studio_id
-                   LEFT JOIN public.booking_seats bs ON bs.booking_id = b.booking_id
-                   LEFT JOIN public.seats se ON se.seat_id = bs.seat_id
-                   WHERE 1 = 1";
-        $params = [];
-
-        $date = trim((string) ($this->request->getGet('date') ?? ''));
-
-        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) === 1) {
-            $sql .= ' AND b.booking_time::date = ?';
-            $params[] = $date;
-        }
-
+        $date   = trim((string) ($this->request->getGet('date') ?? ''));
         $search = trim((string) ($this->request->getGet('search') ?? ''));
 
-        if ($search !== '') {
-            $sql .= ' AND b.booking_code ILIKE ?';
-            $params[] = '%' . $search . '%';
-        }
+        $rows = (new BookingModel())->listForAdmin($date, $search, 300);
 
-        $sql .= ' GROUP BY b.booking_id, sh.show_date, sh.start_time, m.title, st.cinema_name, st.studio_name
-                  ORDER BY b.booking_time DESC';
-
-        $rows = $db->query($sql, $params)->getResultArray();
-
-        $bookings = array_map(static fn (array $row) => [
-            'booking_code'   => $row['booking_code'],
-            'booking_time'   => $row['booking_time'],
-            'customer_name'  => $row['customer_name'],
-            'customer_email' => $row['customer_email'],
+        $bookings = array_map(static fn (array $row): array => [
+            'booking_id'     => self::toInt($row['booking_id']),
+            'booking_code'   => (string) $row['booking_code'],
+            'booking_time'   => (string) $row['booking_time'],
+            'customer_name'  => (string) $row['customer_name'],
+            'customer_email' => (string) $row['customer_email'],
             'total_price'    => self::toFloat($row['total_price']),
-            'payment_status' => $row['payment_status'],
-            'movie_title'    => $row['movie_title'],
-            'cinema_name'    => $row['cinema_name'],
-            'studio_name'    => $row['studio_name'],
-            'show_date'      => $row['show_date'],
+            'payment_status' => (string) $row['payment_status'],
+            'movie_title'    => (string) $row['movie_title'],
+            'cinema_name'    => (string) $row['cinema_name'],
+            'studio_name'    => (string) $row['studio_name'],
+            'show_date'      => (string) $row['show_date'],
             'start_time'     => substr((string) $row['start_time'], 0, 5),
-            'seat_codes'     => self::toList($row['seat_codes']),
+            'seat_codes'     => self::toList($row['seat_codes'] ?? null),
             'seat_count'     => self::toInt($row['seat_count']),
         ], $rows);
 
         $revenue = 0.0;
-
         foreach ($bookings as $booking) {
             if ($booking['payment_status'] === 'PAID') {
                 $revenue += $booking['total_price'];
@@ -347,8 +337,30 @@ class AdminController extends BaseApiController
 
         return $this->ok([
             'bookings' => $bookings,
-            'summary'  => ['total_transactions' => count($bookings), 'revenue' => $revenue],
+            'summary'  => [
+                'total_transactions' => count($bookings),
+                'revenue'            => $revenue,
+            ],
         ], 'Transaksi berhasil dimuat.');
+    }
+
+    public function cancelBooking($id = null)
+    {
+        $bookingId = (int) $id;
+        $result    = (new BookingModel())->cancelAtomic($bookingId, Auth::id(), true, self::jakartaNow());
+
+        if (! $result['ok']) {
+            return $this->fail(
+                $result['message'] ?? 'Gagal membatalkan transaksi.',
+                [],
+                $result['status'] ?? 422
+            );
+        }
+
+        return $this->ok([
+            'booking_id'   => $result['booking_id'],
+            'booking_code' => $result['booking_code'],
+        ], 'Transaksi berhasil dibatalkan dan kursi telah dikembalikan.');
     }
 
     // -----------------------------------------------------------------
@@ -356,10 +368,41 @@ class AdminController extends BaseApiController
     // -----------------------------------------------------------------
 
     /**
-     * @return array<string, string>
+     * Normalises movie payload, preserves existing `popularity` when not explicitly edited,
+     * blocks unsafe image paths, and validates all fields + genre references.
+     *
+     * @param array<string, mixed>      $raw
+     * @param array<string, mixed>|null $existing
+     *
+     * @return array{0: array<string, mixed>, 1: array<string, string>}
      */
-    private function validateMovie(array $input): array
+    private function normaliseAndValidateMovie(array $raw, MovieModel $model, bool $requireGenres, ?array $existing): array
     {
+        $defaultPopularity = $existing !== null ? (float) ($existing['popularity'] ?? 0) : 0.0;
+        $rawPopularity     = array_key_exists('popularity', $raw) && $raw['popularity'] !== null && $raw['popularity'] !== ''
+            ? (float) $raw['popularity']
+            : $defaultPopularity;
+
+        // If an older client sent popularity=0 during edit without intending to wipe an existing score, keep existing score unless explicitly negative/overridden.
+        if ($existing !== null && $rawPopularity === 0.0 && $defaultPopularity > 0.0 && ! isset($raw['keep_zero_popularity'])) {
+            $rawPopularity = $defaultPopularity;
+        }
+
+        $data = [
+            'title'             => trim((string) ($raw['title'] ?? '')),
+            'original_title'    => trim((string) ($raw['original_title'] ?? '')),
+            'release_date'      => trim((string) ($raw['release_date'] ?? '')),
+            'original_language' => trim((string) ($raw['original_language'] ?? '')),
+            'duration_minutes'  => isset($raw['duration_minutes']) && $raw['duration_minutes'] !== '' ? (string) (int) $raw['duration_minutes'] : '',
+            'age_rating'        => trim((string) ($raw['age_rating'] ?? '')),
+            'vote_average'      => isset($raw['vote_average']) && $raw['vote_average'] !== '' ? (string) (float) $raw['vote_average'] : '0',
+            'vote_count'        => isset($raw['vote_count']) && $raw['vote_count'] !== '' ? (string) (int) $raw['vote_count'] : '0',
+            'popularity'        => (string) $rawPopularity,
+            'poster_path'       => trim((string) ($raw['poster_path'] ?? '')),
+            'backdrop_path'     => trim((string) ($raw['backdrop_path'] ?? '')),
+            'overview'          => trim((string) ($raw['overview'] ?? '')),
+        ];
+
         $rules = [
             'title'             => ['label' => 'Judul film', 'rules' => 'required|max_length[255]'],
             'original_title'    => ['label' => 'Judul asli', 'rules' => 'required|max_length[255]'],
@@ -367,113 +410,98 @@ class AdminController extends BaseApiController
             'original_language' => ['label' => 'Bahasa', 'rules' => 'required|max_length[10]'],
             'duration_minutes'  => ['label' => 'Durasi', 'rules' => 'required|integer|greater_than[0]|less_than[600]'],
             'age_rating'        => ['label' => 'Rating usia', 'rules' => 'required|in_list[SU,R13+,D17+,D21+]'],
-            'vote_average'      => ['label' => 'Rating', 'rules' => 'permit_empty|numeric|greater_than[-1]|less_than[10.001]'],
+            'vote_average'      => ['label' => 'Rating', 'rules' => 'permit_empty|numeric|greater_than[-0.001]|less_than[10.001]'],
             'vote_count'        => ['label' => 'Jumlah vote', 'rules' => 'permit_empty|is_natural'],
-            'popularity'        => ['label' => 'Popularitas', 'rules' => 'permit_empty|numeric|greater_than[-1]'],
+            'popularity'        => ['label' => 'Popularitas', 'rules' => 'permit_empty|numeric|greater_than[-0.001]'],
             'poster_path'       => ['label' => 'Poster', 'rules' => 'permit_empty|max_length[255]'],
             'backdrop_path'     => ['label' => 'Backdrop', 'rules' => 'permit_empty|max_length[255]'],
             'overview'          => ['label' => 'Sinopsis', 'rules' => 'required|min_length[20]'],
         ];
 
-        $messages = $this->indonesianMessages($rules);
-        $messages['vote_count']['is_natural'] = 'Jumlah vote harus bilangan bulat positif.';
-
-        $valid = $this->validate($rules, $messages);
-
-        if (! $valid) {
-            return $this->validationErrors();
-        }
-
         $errors = [];
 
-        if (array_key_exists('genre_ids', $input)) {
-            if (! is_array($input['genre_ids']) || $input['genre_ids'] === []) {
-                $errors['genre_ids'] = 'Pilih minimal satu genre.';
-            } else {
-                $ids     = array_map('intval', $input['genre_ids']);
-                $found   = db_connect()->table('genres')->whereIn('genre_id', $ids)->countAllResults();
+        if (! $this->validatePayload($data, $rules)) {
+            $errors = $this->validationErrors();
+        }
 
-                if ($found !== count(array_unique($ids))) {
-                    $errors['genre_ids'] = 'Ada genre yang tidak dikenal.';
-                }
+        foreach (['poster_path' => 'Poster', 'backdrop_path' => 'Backdrop'] as $field => $label) {
+            $val = $data[$field];
+            if ($val !== '' && ! $this->isSafeMediaPath($val)) {
+                $errors[$field] = $label . ' harus berupa path lokal (/posters/... atau /backdrops/...) atau URL HTTPS gambar yang aman.';
             }
         }
 
-        return $errors;
-    }
+        if ($requireGenres) {
+            $genreError = $model->validateGenreIds($raw['genre_ids'] ?? null);
+            if ($genreError !== null) {
+                $errors['genre_ids'] = $genreError;
+            }
+        }
 
-    /**
-     * @return array<string, mixed>
-     */
-    private function movieColumns(array $input): array
-    {
-        return [
-            'title'             => trim((string) $input['title']),
-            'original_title'    => trim((string) $input['original_title']),
-            'release_date'      => $input['release_date'],
-            'original_language' => trim((string) $input['original_language']),
-            'duration_minutes'  => (int) $input['duration_minutes'],
-            'age_rating'        => $input['age_rating'],
-            'vote_average'      => (float) ($input['vote_average'] ?? 0),
-            'vote_count'        => (int) ($input['vote_count'] ?? 0),
-            'popularity'        => (float) ($input['popularity'] ?? 0),
-            'poster_path'       => trim((string) ($input['poster_path'] ?? '')),
-            'backdrop_path'     => trim((string) ($input['backdrop_path'] ?? '')),
-            'overview'          => trim((string) $input['overview']),
+        $columns = [
+            'title'             => $data['title'],
+            'original_title'    => $data['original_title'],
+            'release_date'      => $data['release_date'],
+            'original_language' => $data['original_language'],
+            'duration_minutes'  => (int) $data['duration_minutes'],
+            'age_rating'        => $data['age_rating'],
+            'vote_average'      => (float) $data['vote_average'],
+            'vote_count'        => (int) $data['vote_count'],
+            'popularity'        => (float) $data['popularity'],
+            'poster_path'       => $data['poster_path'],
+            'backdrop_path'     => $data['backdrop_path'],
+            'overview'          => $data['overview'],
         ];
+
+        return [$columns, $errors];
     }
 
-    private function syncGenres(int $movieId, array $genreIds): void
+    private function isSafeMediaPath(string $path): bool
     {
-        $db = db_connect();
-        $db->table('movie_genres')->where('movie_id', $movieId)->delete();
-
-        $rows = [];
-
-        foreach (array_unique(array_map('intval', $genreIds)) as $genreId) {
-            if ($genreId > 0) {
-                $rows[] = ['movie_id' => $movieId, 'genre_id' => $genreId];
-            }
+        if (str_contains($path, '..') || preg_match('/[\x00-\x1F\x7F]/', $path) === 1) {
+            return false;
         }
 
-        if ($rows !== []) {
-            $db->table('movie_genres')->insertBatch($rows);
+        if (str_starts_with($path, '/')) {
+            return preg_match('#^/[A-Za-z0-9_\-./]+$#', $path) === 1;
         }
-    }
 
-    private function findMovie(int $movieId): ?array
-    {
-        $row = db_connect()->table('v_movies_lengkap_3nf')
-            ->where('movie_id', $movieId)
-            ->get()
-            ->getRowArray();
+        if (str_starts_with($path, 'https://')) {
+            return filter_var($path, FILTER_VALIDATE_URL) !== false;
+        }
 
-        return $row === null ? null : $this->presentMovie($row);
+        return false;
     }
 
     /**
-     * Validates movie/studio references and normalises the payload.
+     * @param array<string, mixed> $input
      *
-     * @return array{0: array, 1: array, 2: array}|\\CodeIgniter\\HTTP\\ResponseInterface
+     * @return array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>}|ResponseInterface
      */
     private function prepareShowtime(array $input)
     {
+        $data = [
+            'movie_id'     => isset($input['movie_id']) ? (string) (int) $input['movie_id'] : '',
+            'studio_id'    => isset($input['studio_id']) ? (string) (int) $input['studio_id'] : '',
+            'show_date'    => trim((string) ($input['show_date'] ?? '')),
+            'start_time'   => substr(trim((string) ($input['start_time'] ?? '')), 0, 5),
+            'ticket_price' => isset($input['ticket_price']) ? (string) $input['ticket_price'] : '',
+        ];
+
         $rules = [
-            'movie_id'     => ['label' => 'Film', 'rules' => 'required|integer'],
-            'studio_id'    => ['label' => 'Studio', 'rules' => 'required|integer'],
+            'movie_id'     => ['label' => 'Film', 'rules' => 'required|integer|greater_than[0]'],
+            'studio_id'    => ['label' => 'Studio', 'rules' => 'required|integer|greater_than[0]'],
             'show_date'    => ['label' => 'Tanggal', 'rules' => 'required|valid_date[Y-m-d]'],
             'start_time'   => ['label' => 'Jam tayang', 'rules' => 'required|regex_match[/^([01][0-9]|2[0-3]):[0-5][0-9]$/]'],
             'ticket_price' => ['label' => 'Harga tiket', 'rules' => 'required|numeric|greater_than[0]'],
         ];
 
-        if (! $this->validate($rules, $this->indonesianMessages($rules))) {
+        if (! $this->validatePayload($data, $rules)) {
             return $this->fail('Data jadwal belum lengkap.', $this->validationErrors(), 422);
         }
 
-        $db       = db_connect();
-        $movie    = $db->table('movies')->select('id, title, duration_minutes')->where('id', (int) $input['movie_id'])->get()->getRowArray();
-        $studio   = $db->table('studios')->select('studio_id, cinema_name, studio_name')->where('studio_id', (int) $input['studio_id'])->get()->getRowArray();
-
+        $movie  = (new MovieModel())->findBasic((int) $data['movie_id']);
+        $studio = (new StudioModel())->findBasic((int) $data['studio_id']);
         $errors = [];
 
         if ($movie === null) {
@@ -491,60 +519,25 @@ class AdminController extends BaseApiController
         return [$movie, $studio, [
             'movie_id'     => (int) $movie['id'],
             'studio_id'    => (int) $studio['studio_id'],
-            'show_date'    => $input['show_date'],
-            'start_time'   => $input['start_time'] . ':00',
-            'ticket_price' => (float) $input['ticket_price'],
+            'show_date'    => $data['show_date'],
+            'start_time'   => $data['start_time'] . ':00',
+            'ticket_price' => round((float) $data['ticket_price'], 2),
         ]];
     }
 
     /**
-     * Returns the conflicting showtime, if any, for the same studio and date.
-     *
-     * A 15 minute cleaning buffer is applied to both the new and the existing
-     * screening so back-to-back films never overlap.
+     * @param array<string, string> $conflict
      */
-    private function findOverlap(array $studio, string $date, string $time, array $movie, ?int $ignoreShowtimeId = null): ?array
-    {
-        $sql    = 'SELECT sh.showtime_id, sh.start_time, m.title, m.duration_minutes
-                   FROM public.showtimes sh
-                   JOIN public.movies m ON m.id = sh.movie_id
-                   WHERE sh.studio_id = ? AND sh.show_date = ?';
-        $params = [(int) $studio['studio_id'], $date];
-
-        if ($ignoreShowtimeId !== null) {
-            $sql .= ' AND sh.showtime_id <> ?';
-            $params[] = $ignoreShowtimeId;
-        }
-
-        $rows  = db_connect()->query($sql, $params)->getResultArray();
-        $start = self::startsAt($date, $time);
-        $end   = $start->modify('+' . ((int) $movie['duration_minutes'] + self::CLEANUP_MINUTES) . ' minutes');
-
-        foreach ($rows as $row) {
-            $otherStart = self::startsAt($date, (string) $row['start_time']);
-            $otherEnd   = $otherStart->modify('+' . ((int) $row['duration_minutes'] + self::CLEANUP_MINUTES) . ' minutes');
-
-            if ($start < $otherEnd && $otherStart < $end) {
-                return [
-                    'movie_title' => $row['title'],
-                    'start_time'  => substr((string) $row['start_time'], 0, 5),
-                    'end_time'    => $otherEnd->format('H:i'),
-                ];
-            }
-        }
-
-        return null;
-    }
-
-    private function overlapResponse(array $conflict)
+    private function overlapResponse(array $conflict): ResponseInterface
     {
         return $this->fail(
             sprintf(
-                'Jadwal bentrok dengan "%s" (%s-%s). Beri jeda minimal %d menit antar film.',
+                'Jadwal bentrok dengan "%s" (%s %s-%s). Beri jeda minimal %d menit antar film.',
                 $conflict['movie_title'],
+                $conflict['show_date'] ?? '',
                 $conflict['start_time'],
                 $conflict['end_time'],
-                self::CLEANUP_MINUTES
+                ShowtimeModel::CLEANUP_MINUTES
             ),
             ['start_time' => 'Pilih jam lain atau studio berbeda.'],
             409

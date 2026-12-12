@@ -1,17 +1,18 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Commands;
 
+use App\Models\ShowtimeModel;
 use CodeIgniter\CLI\BaseCommand;
 use CodeIgniter\CLI\CLI;
 
 /**
  * Keeps the demo schedule aligned with "today" in Asia/Jakarta.
  *
- * Showtimes are seeded relative to the day the seed ran, so after a few days
- * every screening would be in the past. Run this command before a demo:
- *
- *   php spark nontonyuk:schedule
+ * Uses `ShowtimeModel::createAtomic()` so cross-midnight overlap checks and
+ * studio row locks apply consistently between CLI and Admin API.
  */
 class RefreshSchedule extends BaseCommand
 {
@@ -24,8 +25,6 @@ class RefreshSchedule extends BaseCommand
     ];
 
     /**
-     * Same template as the seed data: [movie, studio, day offset, time, price].
-     *
      * @var list<array{0: string, 1: string, 2: int, 3: string, 4: int}>
      */
     private const TEMPLATE = [
@@ -50,11 +49,12 @@ class RefreshSchedule extends BaseCommand
 
     public function run(array $params)
     {
-        $db    = db_connect();
-        $days  = max(1, (int) (CLI::getOption('days') ?? 3));
-        $today = new \DateTimeImmutable('now', new \DateTimeZone('Asia/Jakarta'));
+        $db            = db_connect();
+        $showtimeModel = new ShowtimeModel();
+        $days          = max(1, (int) (CLI::getOption('days') ?? 3));
+        $today         = new \DateTimeImmutable('now', new \DateTimeZone('Asia/Jakarta'));
 
-        $removed = $db->query(
+        $db->query(
             'DELETE FROM public.showtimes sh
              WHERE sh.show_date < ?
                AND NOT EXISTS (SELECT 1 FROM public.bookings b WHERE b.showtime_id = sh.showtime_id)',
@@ -63,8 +63,8 @@ class RefreshSchedule extends BaseCommand
 
         CLI::write('Jadwal lampau tanpa transaksi dihapus: ' . $db->affectedRows(), 'yellow');
 
-        $movies  = $this->keyed('movies', 'title', 'id');
-        $studios = $this->keyed('studios', 'studio_name', 'studio_id');
+        $movies  = $this->loadMoviesByTitle($db);
+        $studios = $this->keyed($db, 'studios', 'studio_name', 'studio_id');
         $created = 0;
 
         foreach (self::TEMPLATE as [$movieTitle, $studioName, $offset, $time, $price]) {
@@ -72,15 +72,16 @@ class RefreshSchedule extends BaseCommand
                 continue;
             }
 
-            $date = $today->modify('+' . $offset . ' day')->format('Y-m-d');
-
             if (! isset($movies[$movieTitle], $studios[$studioName])) {
                 continue;
             }
 
+            $date      = $today->modify('+' . $offset . ' day')->format('Y-m-d');
+            $movieInfo = $movies[$movieTitle];
+            $studioId  = $studios[$studioName];
+
             $exists = $db->table('showtimes')
-                ->where('movie_id', $movies[$movieTitle])
-                ->where('studio_id', $studios[$studioName])
+                ->where('studio_id', $studioId)
                 ->where('show_date', $date)
                 ->where('start_time', $time . ':00')
                 ->countAllResults();
@@ -89,19 +90,18 @@ class RefreshSchedule extends BaseCommand
                 continue;
             }
 
-            // Never create two screenings that overlap in the same studio.
-            if (! $this->fits((int) $studios[$studioName], $date, $time, $this->duration($movies[$movieTitle]))) {
-                CLI::write('  dilewati (bentrok): ' . $movieTitle . ' ' . $date . ' ' . $time, 'dark_gray');
-                continue;
-            }
-
-            $db->table('showtimes')->insert([
-                'movie_id'     => $movies[$movieTitle],
-                'studio_id'    => $studios[$studioName],
+            $result = $showtimeModel->createAtomic([
+                'movie_id'     => $movieInfo['id'],
+                'studio_id'    => $studioId,
                 'show_date'    => $date,
                 'start_time'   => $time . ':00',
                 'ticket_price' => $price,
-            ]);
+            ], $movieInfo['duration_minutes']);
+
+            if (! $result['ok']) {
+                CLI::write('  dilewati (bentrok): ' . $movieTitle . ' ' . $date . ' ' . $time, 'dark_gray');
+                continue;
+            }
 
             $created++;
         }
@@ -110,62 +110,52 @@ class RefreshSchedule extends BaseCommand
         CLI::write('Rentang jadwal sekarang: ' . $this->range($db), 'light_gray');
     }
 
-    private function duration(int $movieId): int
-    {
-        $row = db_connect()->table('movies')->select('duration_minutes')->where('id', $movieId)->get()->getRowArray();
-
-        return $row === null ? 120 : (int) $row['duration_minutes'];
-    }
-
     /**
-     * True when [start, start + duration + 15 min) is free in that studio.
+     * @param \CodeIgniter\Database\BaseConnection $db
+     *
+     * @return array<string, array{id: int, duration_minutes: int}>
      */
-    private function fits(int $studioId, string $date, string $time, int $duration): bool
+    private function loadMoviesByTitle($db): array
     {
-        $zone  = new \DateTimeZone('Asia/Jakarta');
-        $start = new \DateTimeImmutable($date . ' ' . $time, $zone);
-        $end   = $start->modify('+' . ($duration + 15) . ' minutes');
-
-        $rows = db_connect()->query(
-            'SELECT sh.start_time, m.duration_minutes
-             FROM public.showtimes sh
-             JOIN public.movies m ON m.id = sh.movie_id
-             WHERE sh.studio_id = ? AND sh.show_date = ?',
-            [$studioId, $date]
-        )->getResultArray();
-
-        foreach ($rows as $row) {
-            $otherStart = new \DateTimeImmutable($date . ' ' . substr((string) $row['start_time'], 0, 8), $zone);
-            $otherEnd   = $otherStart->modify('+' . ((int) $row['duration_minutes'] + 15) . ' minutes');
-
-            if ($start < $otherEnd && $otherStart < $end) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * @return array<string, int>
-     */
-    private function keyed(string $table, string $column, string $keyColumn): array
-    {
-        $rows = db_connect()->table($table)->select($keyColumn . ', ' . $column)->get()->getResultArray();
+        $rows = $db->table('movies')->select('id, title, duration_minutes')->get()->getResultArray();
         $map  = [];
 
         foreach ($rows as $row) {
-            $map[$row[$column]] = (int) $row[$keyColumn];
+            $map[(string) $row['title']] = [
+                'id'               => (int) $row['id'],
+                'duration_minutes' => (int) $row['duration_minutes'],
+            ];
         }
 
         return $map;
     }
 
+    /**
+     * @param \CodeIgniter\Database\BaseConnection $db
+     *
+     * @return array<string, int>
+     */
+    private function keyed($db, string $table, string $column, string $keyColumn): array
+    {
+        $rows = $db->table($table)->select($keyColumn . ', ' . $column)->get()->getResultArray();
+        $map  = [];
+
+        foreach ($rows as $row) {
+            $map[(string) $row[$column]] = (int) $row[$keyColumn];
+        }
+
+        return $map;
+    }
+
+    /**
+     * @param \CodeIgniter\Database\BaseConnection $db
+     */
     private function range($db): string
     {
-        $row = $db->query('SELECT min(show_date) AS first_date, max(show_date) AS last_date, count(*) AS total FROM public.showtimes')
-            ->getRowArray();
+        $row = $db->query(
+            'SELECT min(show_date) AS first_day, max(show_date) AS last_day, count(*) AS total FROM public.showtimes'
+        )->getRowArray();
 
-        return $row['first_date'] . ' → ' . $row['last_date'] . ' (' . $row['total'] . ' jadwal)';
+        return sprintf('%s .. %s (%d jadwal)', $row['first_day'] ?? '-', $row['last_day'] ?? '-', (int) ($row['total'] ?? 0));
     }
 }

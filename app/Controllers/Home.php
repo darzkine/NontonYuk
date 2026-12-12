@@ -1,11 +1,13 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Controllers;
 
-class Home extends BaseController
+/**
+ * Fallback default controller delegating directly to the NontonYuk landing page
+ * so CodeIgniter's default starter debug view is never exposed.
+ */
+class Home extends WebController
 {
-    public function index(): string
-    {
-        return view('welcome_message');
-    }
 }

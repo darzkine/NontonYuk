@@ -1,11 +1,13 @@
 /**
- * Admin dashboard: stats, movie CRUD, showtime CRUD and transaction logs.
+ * Admin dashboard: stats, movie CRUD (preserving popularity + search across 204+ titles),
+ * showtime CRUD, transaction logs, and atomic booking cancellation.
  */
 (function () {
     'use strict';
 
     var state = {
         movies: [],
+        movieQuery: '',
         genres: [],
         showtimes: [],
         studios: [],
@@ -58,7 +60,6 @@
                 (active ? 'bg-forest text-white shadow-card' : 'text-charcoal/60 hover:text-forest');
         });
 
-        // Lazy loading keeps the first paint fast on a remote database.
         if (tab === 'overview' && !state.loaded.dashboard) {
             state.loaded.dashboard = true;
             loadDashboard();
@@ -138,11 +139,33 @@
             '<td class="py-3 pr-3"><span class="badge-lime">' + window.NyUI.escapeHtml(movie.age_rating) + '</span></td>' +
             '<td class="py-3 pr-3 text-sm text-charcoal/70">' + movie.duration_minutes + ' mnt</td>' +
             '<td class="py-3 pr-3 text-[11px] text-gray-500">' + window.NyUI.escapeHtml((movie.genre_names || []).join(', ')) + '</td>' +
-            '<td class="py-3 text-right">' +
+            '<td class="py-3 text-right whitespace-nowrap">' +
                 '<button type="button" data-edit-movie="' + movie.movie_id + '" class="rounded-full px-3 py-1.5 text-xs font-bold text-forest transition hover:bg-lime-soft">Edit</button>' +
                 '<button type="button" data-delete-movie="' + movie.movie_id + '" class="rounded-full px-3 py-1.5 text-xs font-bold text-red-500 transition hover:bg-red-50">Hapus</button>' +
             '</td>' +
         '</tr>';
+    }
+
+    function renderMoviesTable() {
+        var table = $('movies-table');
+        if (!table) { return; }
+
+        var needle = state.movieQuery.toLowerCase();
+        var filtered = state.movies.filter(function (movie) {
+            if (!needle) { return true; }
+            return String(movie.title).toLowerCase().indexOf(needle) !== -1 ||
+                String(movie.original_title).toLowerCase().indexOf(needle) !== -1 ||
+                String((movie.genre_names || []).join(' ')).toLowerCase().indexOf(needle) !== -1;
+        });
+
+        setText(
+            'movies-count-label',
+            filtered.length + ' dari ' + state.movies.length + ' film di katalog.'
+        );
+
+        table.innerHTML = filtered.length > 0
+            ? filtered.map(movieRow).join('')
+            : '<tr><td colspan="5" class="py-8 text-center text-sm text-gray-400">Tidak ada film yang cocok dengan pencarian.</td></tr>';
     }
 
     function loadMovies() {
@@ -151,18 +174,15 @@
                 state.movies = data.movies || [];
                 state.genres = data.genres || [];
 
-                var table = $('movies-table');
-                if (table) {
-                    table.innerHTML = state.movies.length > 0
-                        ? state.movies.map(movieRow).join('')
-                        : '<tr><td colspan="5" class="py-8 text-center text-sm text-gray-400">Belum ada film.</td></tr>';
-                }
+                renderMoviesTable();
 
                 var select = $('sf-movie');
                 if (select) {
+                    var current = select.value;
                     select.innerHTML = '<option value="">Pilih film</option>' + state.movies.map(function (movie) {
                         return '<option value="' + movie.movie_id + '">' + window.NyUI.escapeHtml(movie.title) + '</option>';
                     }).join('');
+                    if (current) { select.value = current; }
                 }
 
                 renderGenreCheckboxes();
@@ -176,7 +196,7 @@
         var wrap = $('mf-genres');
         if (!wrap) { return; }
 
-        var chosen = selected || [];
+        var chosen = (selected || []).map(Number);
 
         wrap.innerHTML = state.genres.map(function (genre) {
             var active = chosen.indexOf(Number(genre.genre_id)) !== -1;
@@ -186,6 +206,7 @@
     }
 
     function setFormLoading(form, loading) {
+        if (!form) { return; }
         var button = form.querySelector('button[type="submit"]');
         if (!button) { return; }
         var label = button.querySelector('[data-submit-label]');
@@ -234,6 +255,7 @@
             'mf-age': movie ? movie.age_rating : 'R13+',
             'mf-vote': movie ? movie.vote_average : '0',
             'mf-votes': movie ? movie.vote_count : '0',
+            'mf-popularity': movie ? movie.popularity : '100',
             'mf-poster': movie ? movie.poster_path : '',
             'mf-backdrop': movie ? movie.backdrop_path : '',
             'mf-overview': movie ? movie.overview : ''
@@ -248,7 +270,6 @@
         renderGenreCheckboxes(movie ? movie.genre_ids : []);
         showFormError('movie-form-error', '');
 
-        // Genres may still be in flight when the modal opens from a cold tab.
         if (state.genres.length === 0) {
             var wrap = $('mf-genres');
             if (wrap) {
@@ -284,6 +305,9 @@
             return Number(button.dataset.genre);
         });
 
+        var popInput = $('mf-popularity');
+        var popularityVal = popInput && popInput.value !== '' ? Number(popInput.value) : 0;
+
         var payload = {
             title: $('mf-title').value.trim(),
             original_title: $('mf-original-title').value.trim(),
@@ -293,7 +317,8 @@
             age_rating: $('mf-age').value,
             vote_average: Number($('mf-vote').value || 0),
             vote_count: Number($('mf-votes').value || 0),
-            popularity: 0,
+            popularity: popularityVal,
+            keep_zero_popularity: popularityVal === 0,
             poster_path: $('mf-poster').value.trim(),
             backdrop_path: $('mf-backdrop').value.trim(),
             overview: $('mf-overview').value.trim(),
@@ -356,7 +381,7 @@
             '</td>' +
             '<td class="py-3 pr-3 text-sm text-charcoal/70">' + money(showtime.ticket_price) +
                 (showtime.bookings_count > 0
-                    ? '<span class="block text-[10px] font-semibold text-lime-700">' + showtime.bookings_count + ' transaksi</span>'
+                    ? '<span class="block text-[10px] font-semibold text-lime-700">' + showtime.bookings_count + ' tiket aktif</span>'
                     : '') +
             '</td>' +
             '<td class="py-3 text-right whitespace-nowrap">' +
@@ -498,6 +523,12 @@
             ? 'bg-lime text-forest'
             : (booking.payment_status === 'CANCELLED' ? 'bg-red-100 text-red-600' : 'bg-amber-100 text-amber-700');
 
+        var cancelAction = booking.payment_status !== 'CANCELLED' && booking.booking_id
+            ? '<button type="button" data-admin-cancel-booking="' + booking.booking_id + '" ' +
+                'data-booking-code="' + window.NyUI.escapeHtml(booking.booking_code) + '" ' +
+                'class="ml-2 rounded-full px-2.5 py-1 text-[11px] font-bold text-red-500 transition hover:bg-red-50">Batalkan</button>'
+            : '';
+
         return '<tr class="border-b border-gray-50">' +
             '<td class="py-3 pr-3">' +
                 '<p class="font-mono text-[12px] font-bold text-forest">' + window.NyUI.escapeHtml(booking.booking_code) + '</p>' +
@@ -512,10 +543,13 @@
                 '<p class="text-[11px] text-gray-400">' + window.NyUI.escapeHtml(booking.cinema_name) + ' · ' +
                     window.NyUI.escapeHtml(window.NyUI.dateLabel(booking.show_date)) + ' ' + window.NyUI.escapeHtml(booking.start_time) + '</p>' +
             '</td>' +
-            '<td class="py-3 pr-3 text-sm text-charcoal/70">' + window.NyUI.escapeHtml((booking.seat_codes || []).join(', ')) + '</td>' +
+            '<td class="py-3 pr-3 text-sm text-charcoal/70">' + window.NyUI.escapeHtml((booking.seat_codes || []).join(', ') || '—') + '</td>' +
             '<td class="py-3 pr-3 text-sm font-bold text-charcoal">' + money(booking.total_price) + '</td>' +
-            '<td class="py-3 text-right"><span class="rounded-full px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider ' + status + '">' +
-                window.NyUI.escapeHtml(booking.payment_status) + '</span></td>' +
+            '<td class="py-3 text-right whitespace-nowrap">' +
+                '<span class="rounded-full px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider ' + status + '">' +
+                    window.NyUI.escapeHtml(booking.payment_status) + '</span>' +
+                cancelAction +
+            '</td>' +
         '</tr>';
     }
 
@@ -550,6 +584,20 @@
                         window.NyUI.escapeHtml(error.message) + '</td></tr>';
                 }
             });
+    }
+
+    async function cancelBookingAdmin(bookingId, code) {
+        if (!window.confirm('Batalkan transaksi "' + code + '" dan lepaskan kursinya?')) {
+            return;
+        }
+
+        try {
+            await window.NyApi.post('api/admin/bookings/' + bookingId + '/cancel', {});
+            window.NyUI.toast('Transaksi ' + code + ' dibatalkan dan kursi telah dikembalikan.', 'success');
+            await Promise.all([loadBookings(), loadDashboard(), loadShowtimes()]);
+        } catch (error) {
+            window.NyUI.toast(error.message, 'error');
+        }
     }
 
     // ------------------------------------------------------------------
@@ -606,6 +654,15 @@
             return;
         }
 
+        var cancelBookingButton = event.target.closest('[data-admin-cancel-booking]');
+        if (cancelBookingButton) {
+            cancelBookingAdmin(
+                Number(cancelBookingButton.dataset.adminCancelBooking),
+                cancelBookingButton.dataset.bookingCode || ''
+            );
+            return;
+        }
+
         if (event.target.closest('#showtime-cancel')) {
             resetShowtimeForm();
             return;
@@ -626,6 +683,15 @@
         }
     });
 
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') {
+            var modal = $('movie-modal');
+            if (modal && !modal.classList.contains('hidden')) {
+                closeMovieModal();
+            }
+        }
+    });
+
     document.addEventListener('DOMContentLoaded', function () {
         window.NyUI.observeFade();
 
@@ -634,6 +700,14 @@
 
         var showtimeForm = $('showtime-form');
         if (showtimeForm) { showtimeForm.addEventListener('submit', submitShowtime); }
+
+        var movieSearch = $('admin-movie-search');
+        if (movieSearch) {
+            movieSearch.addEventListener('input', window.NyUI.debounce(function (event) {
+                state.movieQuery = event.target.value.trim();
+                renderMoviesTable();
+            }, 200));
+        }
 
         var search = $('admin-search');
         if (search) {
@@ -646,7 +720,6 @@
         var dateInput = $('sf-date');
         if (dateInput) { dateInput.value = window.NyUI.isoToday(); }
 
-        // Only real admins may stay on this page.
         if (!window.NyApi.token()) {
             window.sessionStorage.setItem('ny_open_login', '1');
             window.location.href = window.NyApi.BASE;

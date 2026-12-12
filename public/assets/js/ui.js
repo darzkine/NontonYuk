@@ -1,5 +1,5 @@
 /**
- * Small UI toolkit: formatting, toasts, skeletons, poster fallbacks,
+ * Small UI toolkit: formatting, toasts, skeletons, safe poster URLs/fallbacks,
  * scroll animations and empty states.
  */
 (function () {
@@ -23,13 +23,11 @@
     }
 
     function parseDate(value) {
-        // "2026-12-01" -> Date in Asia/Jakarta (timezone-safe, no UTC shift)
         var parts = String(value).split('-');
         return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 12, 0, 0);
     }
 
     function isoToday() {
-        // "Today" always means Asia/Jakarta, no matter where the device is.
         try {
             return new Intl.DateTimeFormat('en-CA', {
                 timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -132,8 +130,13 @@
 
     function posterUrl(path) {
         if (!path) { return ''; }
-        if (/^https?:\/\//i.test(path)) { return path; }
-        return window.NyApi.BASE + String(path).replace(/^\//, '');
+        var raw = String(path).trim();
+        if (!raw || raw.indexOf('..') !== -1) { return ''; }
+        if (/^(javascript|data|vbscript|file):/i.test(raw)) { return ''; }
+        if (/^https:\/\//i.test(raw)) { return raw; }
+        if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(raw)) { return raw; }
+        if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) { return ''; }
+        return window.NyApi.BASE + raw.replace(/^\//, '');
     }
 
     /**
